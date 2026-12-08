@@ -5,12 +5,14 @@ import JSZip from "jszip";
 import { saveAs } from "file-saver";
 import { message } from "ant-design-vue";
 import { debounce } from "lodash-es";
-import copy from "copy-to-clipboard";
+import { copyToClipboard } from "../utils/clipboard";
+import { useTheme } from "../composables/useTheme";
+
+const { isDark } = useTheme();
 
 // 导入方法
 import { analyseAss, uudecode } from "../assets/subtitles-octopus.js";
-
-const { t, locale } = useI18n();
+const { t } = useI18n();
 
 // ========= 设置相关 =========
 const settingsVisible = ref(false);
@@ -38,19 +40,6 @@ const openSettings = () => { settingsVisible.value = true; };
 const loadSettings = () => {
   let cached = localStorage.getItem("subset_settings");
   if (cached) Object.assign(settings, JSON.parse(cached));
-  // 先看本地是否存过语言选择
-  const savedLocale = localStorage.getItem("locale");
-  if (savedLocale) {
-      locale.value = savedLocale;
-  } else {
-    // 没存过就自动检测浏览器语言
-    const browserLang = navigator.language || navigator.userLanguage;
-    if (browserLang && browserLang.toLowerCase().startsWith("en")) {
-        locale.value = "en-US";
-      } else {
-        locale.value = "zh-CN"; // 默认中文
-      }
-  }
 };
 
 // 自动保存到 localStorage（防抖）
@@ -67,12 +56,6 @@ const initSettingsWatchers = () => {
       saveSettingsToLocal,
       { deep: true}
   );
-
-  // 监听语言变化
-  watch(locale, (newVal) => {
-    localStorage.setItem("locale", newVal);
-    // console.log("locale 已保存到 localStorage:", newVal);
-  });
 };
 
 // UTF-8 字符串 -> Base64
@@ -95,6 +78,7 @@ function base64Utf8Decode(base64) {
 const files = ref([]);
 const dragActive = ref(false);
 const API_BASE_URL = import.meta.env.VITE_API_BASE_URL;
+
 let dragCounter = 0;
 const uploadFile = async (fileObj) => {
   try {
@@ -277,12 +261,9 @@ const onCellClick = (value, columnKey) => {
   copyMessage(text);
 };
 
-const copyMessage = (text) => {
-  if (copy(text)) {
-    message.success(t("copied"));
-  } else {
-    message.error(t("copyFail"));
-  }
+const copyMessage = async (text) => {
+  const ok = await copyToClipboard(text);
+  message[ok ? "success" : "error"](ok ? t("copied") : t("copyFail"));
 };
 
 // ========= 输入框预设逻辑 =========
@@ -344,7 +325,7 @@ const handleDragLeave = (e) => { e.preventDefault(); e.stopPropagation(); dragCo
 const handleDrop = async (e) => { e.preventDefault(); e.stopPropagation(); dragActive.value = false; dragCounter = 0; const droppedFiles = e.dataTransfer.files; if (!droppedFiles || droppedFiles.length === 0) return; await processFiles(droppedFiles); };
 const preventDefault = (e) => { e.preventDefault(); e.stopPropagation(); };
 
-onMounted(() => {
+onMounted(async () => {
   loadSettings();
   initSettingsWatchers();
   window.addEventListener("dragenter", handleDragEnter);
@@ -494,7 +475,7 @@ onBeforeUnmount(() => {
 
         <!-- 勾选开关改为两列一行 -->
         <a-row :gutter="16">
-          <a-col :span="12">
+          <a-col :xs="24" :sm="12">
             <a-form-item>
               <template #label>
                 <a-tooltip :title="t('restoreRenamedFontDesc')">
@@ -505,7 +486,7 @@ onBeforeUnmount(() => {
             </a-form-item>
           </a-col>
 
-          <a-col :span="12">
+          <a-col :xs="24" :sm="12">
             <a-form-item>
               <template #label>
                 <a-tooltip :title="t('clearEmbeddedFontsDesc')">
@@ -516,7 +497,7 @@ onBeforeUnmount(() => {
             </a-form-item>
           </a-col>
 
-          <a-col :span="12">
+          <a-col :xs="24" :sm="12">
             <a-form-item>
               <template #label>
                 <a-tooltip :title="t('downloadFontsDesc')">
@@ -527,7 +508,7 @@ onBeforeUnmount(() => {
             </a-form-item>
           </a-col>
 
-          <a-col :span="12">
+          <a-col :xs="24" :sm="12">
             <a-form-item>
               <template #label>
                 <a-tooltip :title="t('clearAfterDownloadDesc')">
@@ -538,7 +519,7 @@ onBeforeUnmount(() => {
             </a-form-item>
           </a-col>
 
-          <a-col :span="12">
+          <a-col :xs="24" :sm="12">
             <a-form-item>
               <template #label>
                 <a-tooltip :title="t('strictModeDesc')">
@@ -550,18 +531,6 @@ onBeforeUnmount(() => {
           </a-col>
         </a-row>
 
-        <!-- 语言选择保持原样 -->
-        <a-form-item>
-          <template #label>
-            <a-tooltip :title="t('languageDesc')">
-              {{ t('languageLabel') }}
-            </a-tooltip>
-          </template>
-          <a-select v-model:value="locale" allow-clear>
-            <a-select-option value="zh-CN">中文</a-select-option>
-            <a-select-option value="en-US">English</a-select-option>
-          </a-select>
-        </a-form-item>
       </a-form>
 
     </a-modal>
@@ -599,7 +568,7 @@ onBeforeUnmount(() => {
 
 /* 鼠标悬停效果（非空才高亮） */
 .cell-content:not(.cell-empty):hover {
-  background: #f6f6f6;
+  background: v-bind("isDark ? '#303030' : '#f6f6f6'");
 }
 
 /* 文件名列最多 400px，超长换行 */

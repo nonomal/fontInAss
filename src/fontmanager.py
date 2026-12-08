@@ -5,8 +5,9 @@ import aiohttp
 import asyncio
 import uharfbuzz
 from cachetools import LRUCache, TTLCache
-from constants import logger, FONT_DIRS, DEFAULT_FONT_PATH, MAIN_LOOP, FONT_CACHE_SIZE, FONT_CACHE_TTL, ONLINE_FONTS_DB_PATH, LOCAL_FONTS_DB_PATH, POOL_CPU_MAX , DISABLE_ONLINE_FONTS
-from utils import get_all_files, get_font_info, save_to_disk, select_font_fromlist
+from constants import logger, FONT_DIRS, DEFAULT_FONT_PATH, MAIN_LOOP, ONLINE_FONTS_DB_PATH, LOCAL_FONTS_DB_PATH, CUSTOM_ONLINE_FONTS
+from config import get_config
+from utils import get_all_files, get_font_info, save_to_disk, select_font_fromlist, left_fixed_width
 from sqlalchemy import Column, Integer, String, Boolean, TypeDecorator, create_engine, ForeignKey, event, update, bindparam, delete, select, or_, JSON
 from sqlalchemy.dialects.sqlite import insert  # 2.0新特性批量插入
 from sqlalchemy.exc import SQLAlchemyError
@@ -81,10 +82,17 @@ class FontName(Base):
 # 数据库管理类
 class FontManager:
     def __init__(self):
-        self.cache = TTLCache(maxsize=FONT_CACHE_SIZE, ttl=FONT_CACHE_TTL) if FONT_CACHE_TTL > 0 else LRUCache(maxsize=FONT_CACHE_SIZE)
-
-        with open(ONLINE_FONTS_DB_PATH, "r", encoding="UTF-8") as f:
-            (self.onlineMapIndex, self.onlineMapData) = json.load(f)
+        cache_size = get_config("FONT_CACHE_SIZE")
+        cache_ttl = get_config("FONT_CACHE_TTL")
+        self.cache = TTLCache(maxsize=cache_size, ttl=cache_ttl) if cache_ttl > 0 else LRUCache(maxsize=cache_size)
+        if os.path.exists(CUSTOM_ONLINE_FONTS):
+            logger.info(f"加载自定义字体在线字体")
+            with open(CUSTOM_ONLINE_FONTS, "r", encoding="UTF-8") as f:
+                (self.onlineMapHosts , self.onlineMapIndex, self.onlineMapData) = json.load(f)
+        else:
+            with open(ONLINE_FONTS_DB_PATH, "r", encoding="UTF-8") as f:
+                (self.onlineMapHosts , self.onlineMapIndex, self.onlineMapData) = json.load(f)
+       
         self.http_session = aiohttp.ClientSession(loop=MAIN_LOOP, connector=aiohttp.TCPConnector(verify_ssl=False, loop=MAIN_LOOP))  # 下载的session
         # self.executor = ThreadPoolExecutor(max_workers=POOL_CPU_MAX * 2)
         # 初始化数据库
@@ -233,7 +241,7 @@ class FontManager:
             font_list.append(rec)
 
         with open("onlineFonts.json", "w", encoding="UTF-8") as f:
-            json.dump([name_index_dict, font_list], f, ensure_ascii=True)
+            json.dump([["https://vip.123pan.cn/1833788059/direct/超级字体整合包 XZ/","https://fonts.storage.rd5isto.org/超级字体整合包 XZ/"],name_index_dict, font_list], f, ensure_ascii=True)
         print("onlineFonts.json 已写入")
 
     def select_font_online(self, target_font_name, target_weight, target_italic):
@@ -273,37 +281,46 @@ class FontManager:
             # self.executor.shutdown(wait=True)
             self.db_session.close()
             engine.dispose()
-            MAIN_LOOP.create_task(self.http_session.close())
         except Exception as e:
             logger.exception("关闭数据库连接发生错误")
 
+    async def close_async(self):
+        self.close()
+        if self.http_session and not self.http_session.closed:
+            await self.http_session.close()
+
     async def load_font(self, target_font_name, target_weight, target_italic):
-        db_font_name = target_font_name.strip().lower()
+        db_font_name = target_font_name.strip().lower().lstrip("@")  # @X 即 X 的竖排变体（libass 自行剥离 @ 后按 X 渲染），此处同步剥离以便匹配正体
         if (db_font_name, target_weight, target_italic) in self.cache:
             (font_bytes, index) = self.cache[(db_font_name, target_weight, target_italic)]  # 刷新缓存
             self.cache[(db_font_name, target_weight, target_italic)] = (font_bytes, index)
-            logger.info(f"已缓存 {len(font_bytes) / (1024 * 1024):.2f}MB \t\t[{(db_font_name, target_weight, target_italic)} <== <cache> ]")
+            logger.info(left_fixed_width(f"加载已缓存的字体 {len(font_bytes) / (1024 * 1024):.2f}MB") +   f"[{(db_font_name, target_weight, target_italic)} <== <cache> ]")
             return font_bytes, index
         elif result := self.select_font_local(db_font_name, target_weight, target_italic):
             path, index = result
             start = time.perf_counter_ns()
             font_bytes = uharfbuzz.Blob.from_file_path(path)
-            logger.info(f"本地 {len(font_bytes) / (1024 * 1024):.2f}MB {(time.perf_counter_ns() - start) / 1000000:.2f}ms \t[{(db_font_name, target_weight, target_italic)} <== {path}]")
+            logger.info(left_fixed_width(f"从本地加载字体 {len(font_bytes) / (1024 * 1024):.2f}MB {(time.perf_counter_ns() - start) / 1000000:.2f}ms") +   f"[{(db_font_name, target_weight, target_italic)} <== {path}]")
             self.cache[(db_font_name, target_weight, target_italic)] = (font_bytes, index)
             return font_bytes, index
         else:
-            if DISABLE_ONLINE_FONTS:
-                logger.info(f"已禁用在线字体下载 [{(target_font_name, target_weight, target_italic)}]")
+            if get_config("DISABLE_ONLINE_FONTS"):
+                logger.info(left_fixed_width(f"已禁用在线字体下载") + f" [{(target_font_name, target_weight, target_italic)}]")
                 return None, None
             elif result := self.select_font_online(db_font_name, target_weight, target_italic):
                 path, index = result
-                logger.info(f"下载字体 [CDN:{path}]")
+                logger.info(left_fixed_width(f"尝试下载字体") + f"[CDN:{path}]")
                 start = time.perf_counter_ns()
-                resp = await self.http_session.get(f"https://vip.123pan.cn/1833788059/direct/超级字体整合包 XZ/{path}", timeout=10)
-                if not resp.ok:
-                    resp = await self.http_session.get(f"https://fonts.storage.rd5isto.org/超级字体整合包 XZ/{path}", timeout=10)
-                font_bytes = await resp.read()
-                logger.info(f"下载 {len(font_bytes) / (1024 * 1024):.2f}MB {(time.perf_counter_ns() - start) / 1000000:.2f}ms \t[{(db_font_name, target_weight, target_italic)} <== CDN:{path}]")
+                font_bytes = None
+                for host in self.onlineMapHosts:
+                    resp = await self.http_session.get(f"{host}{path}", timeout=10)
+                    if resp.ok:
+                        font_bytes = await resp.read()
+                        break
+                if font_bytes is None:
+                    logger.warning(f"所有CDN下载失败 [{(db_font_name, target_weight, target_italic)}]")
+                    return None, None
+                logger.info(left_fixed_width(f"从CDN加载字体 {len(font_bytes) / (1024 * 1024):.2f}MB {(time.perf_counter_ns() - start) / 1000000:.2f}ms") + f"[{(db_font_name, target_weight, target_italic)} <== CDN:{path}]")
                 self.cache[(db_font_name, target_weight, target_italic)] = (font_bytes, index)
                 save_path = os.path.join(os.path.join(DEFAULT_FONT_PATH, "download"), f"超级字体整合包 XZ/{path}")
                 save_dir = os.path.dirname(save_path)
@@ -314,7 +331,7 @@ class FontManager:
                 return None, None
 
     async def select_font(self, target_font_name, target_weight, target_italic):
-        db_font_name = target_font_name.strip().lower()
+        db_font_name = target_font_name.strip().lower().lstrip("@")  # @X 即 X 的竖排变体（libass 自行剥离 @ 后按 X 渲染），此处同步剥离以便匹配正体
         if (
             (db_font_name, target_weight, target_italic) in self.cache
             or self.select_font_local(db_font_name, target_weight, target_italic)
